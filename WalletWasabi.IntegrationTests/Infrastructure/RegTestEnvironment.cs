@@ -193,7 +193,7 @@ public sealed class RegTestEnvironment : IAsyncDisposable
 	/// Synchronizes filters from Bitcoin Core P2P network using the production Synchronizer.
 	/// This uses the compact filter protocol (BIP 157/158) to fetch filters from a connected peer.
 	/// </summary>
-	public async Task SyncFiltersP2PAsync(CancellationToken cancellationToken = default)
+	public async Task SyncFiltersP2PAsync(CancellationToken cancellationToken = default, int? targetHeight = null)
 	{
 		var blockHeaderChain = new ConcurrentChain(Network);
 
@@ -219,8 +219,8 @@ public sealed class RegTestEnvironment : IAsyncDisposable
 		// Connect and handshake
 		node.VersionHandshake(cancellationToken);
 
-		// Get the target height from Bitcoin Core
-		var targetHeight = await RpcClient.GetBlockCountAsync(cancellationToken).ConfigureAwait(false);
+		// CachedRpcClient.GetBlockCountAsync can lag the tip; callers that just mined should pass targetHeight.
+		targetHeight ??= await RpcClient.GetBlockCountAsync(cancellationToken).ConfigureAwait(false);
 
 		// Wait for block headers to sync to target height (with timeout)
 		// This fixes a race condition where filter sync would start before block headers were ready
