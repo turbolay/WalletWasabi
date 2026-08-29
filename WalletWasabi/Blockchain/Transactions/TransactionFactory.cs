@@ -327,12 +327,17 @@ public class TransactionFactory
 		{
 			Logger.LogInfo($"Negotiating payjoin payment with `{payjoinClient.PaymentUrl}`.");
 
+			RootedKeyPath? taprootAccountKeyPath = KeyManager.TaprootExtPubKey is null
+				? null
+				: new RootedKeyPath(masterFingerprint, KeyManager.TaprootAccountKeyPath);
 			psbt = payjoinClient.RequestPayjoin(
 				psbt,
 				KeyManager.SegwitExtPubKey,
 				new RootedKeyPath(masterFingerprint, KeyManager.SegwitAccountKeyPath),
 				changeHdPubKey,
-				CancellationToken.None).GetAwaiter().GetResult(); // WTF??!
+				CancellationToken.None,
+				KeyManager.TaprootExtPubKey,
+				taprootAccountKeyPath).GetAwaiter().GetResult(); // WTF??!
 			builder.SignPSBT(psbt);
 
 			Logger.LogInfo("Payjoin payment was negotiated successfully.");

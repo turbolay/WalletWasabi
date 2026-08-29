@@ -9,5 +9,12 @@ public interface IPayjoinClient
 {
 	Uri PaymentUrl { get; }
 
-	Task<PSBT> RequestPayjoin(PSBT originalTx, IHDKey accountKey, RootedKeyPath rootedKeyPath, HdPubKey changeHdPubKey, CancellationToken cancellationToken);
+	Task<PSBT> RequestPayjoin(
+		PSBT originalTx,
+		IHDKey accountKey,
+		RootedKeyPath rootedKeyPath,
+		HdPubKey changeHdPubKey,
+		CancellationToken cancellationToken,
+		IHDKey? taprootAccountKey = null,
+		RootedKeyPath? taprootRootedKeyPath = null);
 }

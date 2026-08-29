@@ -1,8 +1,12 @@
 using NBitcoin;
 using System.Threading.Tasks;
 using System.Linq;
+using WalletWasabi.Blockchain.Analysis.Clustering;
 using WalletWasabi.Blockchain.Keys;
 using WalletWasabi.Blockchain.TransactionBuilding;
+using WalletWasabi.Blockchain.TransactionOutputs;
+using WalletWasabi.Blockchain.Transactions;
+using WalletWasabi.Models;
 using WalletWasabi.WebClients.PayJoin;
 using Xunit;
 using System.Net.Http;
@@ -89,6 +93,97 @@ public class PayjoinTests
 		Assert.True(tx.Signed);
 		Assert.Single(tx.InnerWalletOutputs);
 		Assert.Single(tx.OuterWalletOutputs);
+	}
+
+	[Fact]
+	public void MaliciousReceiverCannotReplaceTaprootChange()
+	{
+		using var taprootWallet = CreateTaprootChangeWallet();
+		using Key invoiceKey = new();
+		using Key stolenChangeKey = new();
+		var invoiceScript = invoiceKey.PubKey.GetScriptPubKey(ScriptPubKeyType.Segwit);
+		var stolenChangeScript = stolenChangeKey.PubKey.GetScriptPubKey(ScriptPubKeyType.Segwit);
+		var amountToPay = Money.Coins(0.001m);
+
+		using var mockHttpClient = new MockHttpClient();
+		mockHttpClient.OnSendAsync = req =>
+			PayjoinServerOkAsync(req, psbt =>
+			{
+				var proposal = psbt.GetGlobalTransaction();
+				var change = proposal.Outputs.Single(x => x.ScriptPubKey != invoiceScript);
+				Assert.True(change.ScriptPubKey.IsScriptType(ScriptType.Taproot));
+				change.ScriptPubKey = stolenChangeScript;
+				return PSBT.FromTransaction(proposal, Network.Main);
+			});
+
+		var parameters = CreateBuilder()
+			.SetPayment(new PaymentIntent(invoiceScript, amountToPay))
+			.SetAllowedInputs([taprootWallet.Coin.Outpoint])
+			.Build();
+
+		var result = taprootWallet.Factory.BuildTransaction(
+			parameters,
+			payjoinClient: NewPayjoinClient(mockHttpClient));
+
+		Assert.True(result.Signed);
+		Assert.Equal(TransactionCheckResult.Success, result.Transaction.Transaction.Check());
+		Assert.DoesNotContain(result.Transaction.Transaction.Outputs, x => x.ScriptPubKey == stolenChangeScript);
+		var changeOutput = Assert.Single(result.InnerWalletOutputs);
+		Assert.True(changeOutput.ScriptPubKey.IsScriptType(ScriptType.Taproot));
+		Assert.Equal(taprootWallet.Coin.Amount - amountToPay - result.Fee, changeOutput.Amount);
+		Assert.Equal(taprootWallet.Coin.Outpoint, Assert.Single(result.Transaction.Transaction.Inputs).PrevOut);
+	}
+
+	[Fact]
+	public void HonestPayjoinServerKeepsTaprootChange()
+	{
+		using var taprootWallet = CreateTaprootChangeWallet();
+		var amountToPay = Money.Coins(0.001m);
+		var invoiceScript = BitcoinFactory.CreateScript();
+		var serverCoinAmount = Money.Coins(0.345m);
+
+		using var mockHttpClient = new MockHttpClient();
+		mockHttpClient.OnSendAsync = req =>
+			PayjoinServerOkAsync(req, psbt =>
+			{
+				var clientTx = psbt.ExtractTransaction();
+				foreach (var input in clientTx.Inputs)
+				{
+					input.WitScript = WitScript.Empty;
+				}
+
+				var serverCoinKey = new Key();
+				var serverCoin = Coin(serverCoinAmount.ToDecimal(MoneyUnit.BTC), serverCoinKey.PubKey.GetScriptPubKey(ScriptPubKeyType.Segwit));
+				clientTx.Inputs.Add(serverCoin.Outpoint);
+				var paymentOutput = clientTx.Outputs.First(x => x.Value == amountToPay);
+				paymentOutput.Value += (Money)serverCoin.Amount;
+				var newPsbt = PSBT.FromTransaction(clientTx, Network.Main);
+
+				var serverCoinToSign = newPsbt.Inputs.FindIndexedInput(serverCoin.Outpoint);
+				Assert.NotNull(serverCoinToSign);
+
+				serverCoinToSign.UpdateFromCoin(serverCoin);
+				serverCoinToSign.Sign(serverCoinKey);
+				serverCoinToSign.FinalizeInput();
+				return newPsbt;
+			});
+
+		var parameters = CreateBuilder()
+			.SetPayment(new PaymentIntent(invoiceScript, amountToPay))
+			.SetAllowedInputs([taprootWallet.Coin.Outpoint])
+			.Build();
+
+		var result = taprootWallet.Factory.BuildTransaction(
+			parameters,
+			payjoinClient: NewPayjoinClient(mockHttpClient));
+
+		Assert.True(result.Signed);
+		Assert.Equal(TransactionCheckResult.Success, result.Transaction.Transaction.Check());
+		var changeOutput = Assert.Single(result.InnerWalletOutputs);
+		var paymentOutput = Assert.Single(result.OuterWalletOutputs);
+		Assert.True(changeOutput.ScriptPubKey.IsScriptType(ScriptType.Taproot));
+		Assert.Equal(amountToPay + serverCoinAmount, paymentOutput.Amount);
+		Assert.Equal(2, result.Transaction.Transaction.Inputs.Count);
 	}
 
 	[Fact]
@@ -450,4 +545,43 @@ public class PayjoinTests
 
 	private static PayjoinClient NewPayjoinClient(HttpClient client)
 		=> new(new Uri("http://localhost"), client);
+
+	private static TaprootChangeWallet CreateTaprootChangeWallet()
+	{
+		const string password = "foo";
+		var keyManager = ServiceFactory.CreateKeyManager(password, isTaprootAllowed: true);
+		keyManager.ChangeScriptPubKeyType = PreferredScriptPubKeyType.Specified.Taproot;
+
+		var segwitInputKey = keyManager
+			.GetKeys(x =>
+				!x.IsInternal &&
+				x.FullKeyPath.GetScriptTypeFromKeyPath() == ScriptPubKeyType.Segwit)
+			.First();
+		segwitInputKey.SetLabel(new LabelsArray("Pablo"));
+
+		var walletCoin = BitcoinFactory.CreateSmartCoin(
+			segwitInputKey,
+			amountBtc: 0.1m,
+			confirmed: true,
+			anonymitySet: 1);
+
+		var coins = new CoinsView([walletCoin]);
+		var transactionStore = new AllTransactionStore(".", Network.Main);
+		var transactionFactory = new TransactionFactory(
+			Network.Main,
+			keyManager,
+			coins,
+			transactionStore,
+			password);
+
+		return new TaprootChangeWallet(transactionFactory, walletCoin, transactionStore);
+	}
+
+	private sealed class TaprootChangeWallet(TransactionFactory factory, SmartCoin coin, AllTransactionStore store) : IDisposable
+	{
+		public TransactionFactory Factory { get; } = factory;
+		public SmartCoin Coin { get; } = coin;
+
+		public void Dispose() => store.Dispose();
+	}
 }

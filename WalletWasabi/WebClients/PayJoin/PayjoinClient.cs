@@ -25,7 +25,14 @@ public class PayjoinClient : IPayjoinClient
 	public Uri PaymentUrl { get; }
 	private readonly HttpClient _httpClient;
 
-	public async Task<PSBT> RequestPayjoin(PSBT originalTx, IHDKey accountKey, RootedKeyPath rootedKeyPath, HdPubKey changeHdPubKey, CancellationToken cancellationToken)
+	public async Task<PSBT> RequestPayjoin(
+		PSBT originalTx,
+		IHDKey accountKey,
+		RootedKeyPath rootedKeyPath,
+		HdPubKey changeHdPubKey,
+		CancellationToken cancellationToken,
+		IHDKey? taprootAccountKey = null,
+		RootedKeyPath? taprootRootedKeyPath = null)
 	{
 		if (originalTx.IsAllFinalized())
 		{
@@ -35,7 +42,8 @@ public class PayjoinClient : IPayjoinClient
 		var optionalParameters = new PayjoinClientParameters();
 		if (changeHdPubKey is { })
 		{
-			var changeOutput = originalTx.Outputs.FirstOrDefault(x => x.ScriptPubKey == changeHdPubKey.P2wpkhScript);
+			var changeScript = changeHdPubKey.GetAssumedScriptPubKey();
+			var changeOutput = originalTx.Outputs.FirstOrDefault(x => x.ScriptPubKey == changeScript);
 
 			if (changeOutput is PSBTOutput o)
 			{
@@ -53,7 +61,7 @@ public class PayjoinClient : IPayjoinClient
 		optionalParameters.MaxAdditionalFeeContribution = originalFeeRate.GetFee(Helpers.Constants.P2wpkhInputVirtualSize);
 		optionalParameters.DisableOutputSubstitution = false;
 
-		var sentBefore = -originalTx.GetBalance(ScriptPubKeyType.Segwit, accountKey, rootedKeyPath);
+		var sentBefore = GetSentAmount(originalTx, accountKey, rootedKeyPath, taprootAccountKey, taprootRootedKeyPath, changeHdPubKey);
 		var oldGlobalTx = originalTx.GetGlobalTransaction();
 
 		var cloned = originalTx.Clone();
@@ -169,27 +177,10 @@ public class PayjoinClient : IPayjoinClient
 		}
 
 		// Making sure that our inputs are finalized, and that some of our inputs have not been added.
-		int ourInputCount = 0;
-		var accountHDScriptPubkey = new HDKeyScriptPubKey(accountKey, ScriptPubKeyType.Segwit);
-		foreach (var input in newPSBT.Inputs.CoinsFor(accountHDScriptPubkey, accountKey, rootedKeyPath))
+		int ourInputCount = CountAndValidateOurInputs(newPSBT, oldGlobalTx, newGlobalTx, ScriptPubKeyType.Segwit, accountKey, rootedKeyPath);
+		if (taprootAccountKey is not null && taprootRootedKeyPath is not null)
 		{
-			if (oldGlobalTx.Inputs.FindIndexedInput(input.PrevOut) is IndexedTxIn ourInput)
-			{
-				ourInputCount++;
-				if (input.IsFinalized())
-				{
-					throw new PayjoinSenderException("A PSBT input from us should not be finalized");
-				}
-
-				if (newGlobalTx.Inputs[input.Index].Sequence != ourInput.TxIn.Sequence)
-				{
-					throw new PayjoinSenderException("The sequence of one of our input has been modified");
-				}
-			}
-			else
-			{
-				throw new PayjoinSenderException("The payjoin receiver added some of our own inputs in the proposal");
-			}
+			ourInputCount += CountAndValidateOurInputs(newPSBT, oldGlobalTx, newGlobalTx, ScriptPubKeyType.TaprootBIP86, taprootAccountKey, taprootRootedKeyPath);
 		}
 
 		foreach (var input in newPSBT.Inputs)
@@ -231,7 +222,7 @@ public class PayjoinClient : IPayjoinClient
 			throw new PayjoinSenderException("The payjoin receiver added too much inputs");
 		}
 
-		var sentAfter = -newPSBT.GetBalance(ScriptPubKeyType.Segwit, accountKey, rootedKeyPath);
+		var sentAfter = GetSentAmount(newPSBT, accountKey, rootedKeyPath, taprootAccountKey, taprootRootedKeyPath, changeHdPubKey);
 
 		if (sentAfter > sentBefore)
 		{
@@ -265,6 +256,73 @@ public class PayjoinClient : IPayjoinClient
 		}
 
 		return newPSBT;
+	}
+
+	private static Money GetSentAmount(
+		PSBT psbt,
+		IHDKey accountKey,
+		RootedKeyPath rootedKeyPath,
+		IHDKey? taprootAccountKey,
+		RootedKeyPath? taprootRootedKeyPath,
+		HdPubKey? changeHdPubKey)
+	{
+		var sent = -psbt.GetBalance(ScriptPubKeyType.Segwit, accountKey, rootedKeyPath);
+		if (taprootAccountKey is not null && taprootRootedKeyPath is not null)
+		{
+			sent += -psbt.GetBalance(ScriptPubKeyType.TaprootBIP86, taprootAccountKey, taprootRootedKeyPath);
+		}
+
+		// Wasabi writes BIP32 HD keypaths, not TAP_BIP32_DERIVATION. NBitcoin's
+		// Taproot GetBalance only sees the latter, so BIP86 change would otherwise
+		// be treated as money leaving the wallet on both sides of the comparison.
+		if (changeHdPubKey is { } changeKey)
+		{
+			var changeScript = changeKey.GetAssumedScriptPubKey();
+			if (changeScript.IsScriptType(ScriptType.Taproot))
+			{
+				var changeOutput = psbt.Outputs.FirstOrDefault(o => o.ScriptPubKey == changeScript);
+				if (changeOutput is not null)
+				{
+					sent -= changeOutput.Value;
+				}
+			}
+		}
+
+		return sent;
+	}
+
+	private static int CountAndValidateOurInputs(
+		PSBT newPsbt,
+		Transaction oldGlobalTx,
+		Transaction newGlobalTx,
+		ScriptPubKeyType scriptPubKeyType,
+		IHDKey accountKey,
+		RootedKeyPath rootedKeyPath)
+	{
+		var ourInputCount = 0;
+		var accountHdScriptPubKey = new HDKeyScriptPubKey(accountKey, scriptPubKeyType);
+		foreach (var input in newPsbt.Inputs.CoinsFor(accountHdScriptPubKey, accountKey, rootedKeyPath))
+		{
+			if (oldGlobalTx.Inputs.FindIndexedInput(input.PrevOut) is IndexedTxIn ourInput)
+			{
+				ourInputCount++;
+				if (input.IsFinalized())
+				{
+					throw new PayjoinSenderException("A PSBT input from us should not be finalized");
+				}
+
+				if (newGlobalTx.Inputs[input.Index].Sequence != ourInput.TxIn.Sequence)
+				{
+					throw new PayjoinSenderException("The sequence of one of our input has been modified");
+				}
+			}
+			else
+			{
+				throw new PayjoinSenderException("The payjoin receiver added some of our own inputs in the proposal");
+			}
+		}
+
+		return ourInputCount;
 	}
 
 	internal static Uri ApplyOptionalParameters(Uri endpoint, PayjoinClientParameters clientParameters)
